@@ -144,6 +144,39 @@ def test_uniform_group_edits_each_layer_by_its_own_spec():
     assert edited["idx"].shape == (NUM_BLOCKS, 1, num_states, INDEXER_WIDTH)
 
 
+def _nhd_kernel_paged(
+    num_states: int, kernel_rows: int, width: int, dtype
+) -> torch.Tensor:
+    """States-major kernel pages: ``[pages, rows, 1, width]``."""
+    pages = NUM_BLOCKS * num_states // kernel_rows
+    numel = pages * kernel_rows * width
+    return torch.arange(numel).to(dtype).reshape(pages, kernel_rows, 1, width)
+
+
+def test_ascend_nope_pair_and_indexer_tuple_in_one_group():
+    """vLLM-Ascend NHD: ``(k_cache, zero-width rope)`` plus a 1-tuple indexer."""
+    mla_k = _nhd_kernel_paged(BLOCK_SIZE, MLA_KERNEL_ROWS, MLA_WIDTH, torch.bfloat16)
+    rope = mla_k.as_strided((*mla_k.shape[:-1], 0), mla_k.stride())
+    num_states = BLOCK_SIZE // INDEXER_TOKENS_PER_STATE
+    idx_k = _nhd_kernel_paged(
+        num_states, INDEXER_KERNEL_ROWS, INDEXER_WIDTH, torch.uint8
+    )
+    config = _config({"mla": _mla_spec(), "idx": _indexer_spec()})
+
+    edited = apply_kv_cache_group_edits(
+        config,
+        {"mla": (mla_k, rope), "idx": (idx_k,)},
+        layout_hints={},
+    )
+
+    assert isinstance(edited["mla"], torch.Tensor)
+    assert edited["mla"].shape == (NUM_BLOCKS, BLOCK_SIZE, 1, MLA_WIDTH)
+    assert edited["mla"].data_ptr() == mla_k.data_ptr()
+    assert isinstance(edited["idx"], torch.Tensor)
+    assert edited["idx"].shape == (NUM_BLOCKS, num_states, 1, INDEXER_WIDTH)
+    assert edited["idx"].data_ptr() == idx_k.data_ptr()
+
+
 def test_logical_block_cache_passes_through():
     raw = _kernel_paged(BLOCK_SIZE, BLOCK_SIZE, MLA_WIDTH, torch.bfloat16)
 

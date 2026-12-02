@@ -766,6 +766,34 @@ class _MambaUnifiedViewEdit(KVCacheGroupEdit):
         )
 
 
+def _single_mla_plane(kv_cache: RegisteredKVCache) -> torch.Tensor | None:
+    """Return the one non-empty plane of an MLA cache, or ``None``.
+
+    A bare tensor is that plane. vLLM-Ascend also wraps it in a sequence: a
+    1-tuple, or ``(k_cache, rope_cache)`` whose rope plane has width 0
+    (``qk_rope_head_dim == 0``). Two non-empty planes are a different layout.
+    """
+    if isinstance(kv_cache, torch.Tensor):
+        return kv_cache
+    if not isinstance(kv_cache, (list, tuple)) or not kv_cache:
+        return None
+    if not all(isinstance(plane, torch.Tensor) for plane in kv_cache):
+        return None
+    first = kv_cache[0]
+    if first.ndim not in (3, 4) or any(
+        plane.ndim != first.ndim
+        or plane.shape[:-1] != first.shape[:-1]
+        or plane.dtype != first.dtype
+        or plane.device != first.device
+        for plane in kv_cache
+    ):
+        return None
+    active = [plane for plane in kv_cache if int(plane.shape[-1]) > 0]
+    if len(active) != 1:
+        return None
+    return active[0]
+
+
 class _SubpagedMLAAttentionViewEdit(KVCacheGroupEdit):
     """Re-view a kernel-paged MLA cache as logical-block pages.
 
@@ -777,6 +805,10 @@ class _SubpagedMLAAttentionViewEdit(KVCacheGroupEdit):
     (``block_size / tokens_per_state``), so declared slot compression is
     preserved and the server still derives it from
     ``tokens_per_block / slots_per_block``.
+
+    vLLM-Ascend registers that same single plane as a 1-tuple, or as
+    ``(k_cache, rope_cache)`` with a zero-width rope plane. The edit unwraps
+    the non-empty plane and returns it as one tensor.
     """
 
     name = "subpaged-mla-attention-view"
@@ -787,11 +819,16 @@ class _SubpagedMLAAttentionViewEdit(KVCacheGroupEdit):
         kv_cache: RegisteredKVCache,
         kind: KVCacheSpecKind | None = None,
     ) -> bool:
+        if _spec_kind(spec, kind) != KVCacheSpecKind.MLA_ATTENTION:
+            return False
+        plane = _single_mla_plane(kv_cache)
+        if plane is None or plane.ndim not in (3, 4):
+            return False
+        # A zero-width partner plane must be dropped even when the kernel
+        # already pages at the logical block: format 17 rejects a 0-byte plane.
+        has_empty_plane = not isinstance(kv_cache, torch.Tensor) and len(kv_cache) > 1
         return (
-            _spec_kind(spec, kind) == KVCacheSpecKind.MLA_ATTENTION
-            and isinstance(kv_cache, torch.Tensor)
-            and kv_cache.ndim in (3, 4)
-            and kv_cache.shape[_mla_states_dim(kv_cache)] != _num_states(spec)
+            plane.shape[_mla_states_dim(plane)] != _num_states(spec) or has_empty_plane
         )
 
     def apply(
@@ -812,7 +849,13 @@ class _SubpagedMLAAttentionViewEdit(KVCacheGroupEdit):
                 kernel pages of one logical block do not tile its page bytes
                 exactly (an undeclared packed layout that must not be edited).
         """
-        assert isinstance(kv_cache, torch.Tensor)
+        plane = _single_mla_plane(kv_cache)
+        if plane is None or plane.ndim not in (3, 4):
+            raise ValueError(
+                "expected a rank-3 or rank-4 single-plane MLA cache, "
+                f"got {type(kv_cache).__name__}"
+            )
+        kv_cache = plane
         states_dim = _mla_states_dim(kv_cache)
         if kv_cache.ndim == 4 and kv_cache.shape[3 - states_dim] != 1:
             raise ValueError(

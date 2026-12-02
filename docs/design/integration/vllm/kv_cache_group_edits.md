@@ -174,6 +174,13 @@ leaf spec: GLM-5.3-Flash's MLA and indexer layers share one
 `UniformTypeKVCacheSpecs` group with different `num_states` (sparse MLA at 64
 rows and the kpool indexer at 32 under a 1152-token block).
 
+vLLM-Ascend registers that single plane inside a sequence: a `(k_cache,)`
+1-tuple (compressed indexer, packed SFA) or a `(k_cache, rope_cache)` pair
+whose rope plane has trailing width 0 (`qk_rope_head_dim == 0`, GLM-5.3-Flash
+NoPE). `_SubpagedMLAAttentionViewEdit` unwraps the one non-empty plane and
+re-views it as a bare rank-4 tensor, which detects as format 13
+(`NL_X_NB_BS_NH_CS`). A tuple with two non-empty planes is left unchanged.
+
 ## Startup validation
 
 `validate_kv_cache_groups` (called at connector init and again at

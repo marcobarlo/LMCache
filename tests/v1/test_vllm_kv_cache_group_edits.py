@@ -76,6 +76,7 @@ class _Spec:
     page_size_bytes: int
     real_page_size_bytes: int | None = None
     mamba_cache_mode: str = "align"
+    num_states: int | None = None
 
 
 @dataclass
@@ -961,3 +962,214 @@ def test_validate_accepts_mamba_group_by_prefix_caching(edits, prefix_caching):
     else:
         with pytest.raises(ValueError, match="mamba_cache_mode='none'"):
             edits.validate_kv_cache_groups(config)
+
+
+# GLM-5.3-Flash on vLLM-Ascend: a 640-token block, sparse MLA kernel-paged at
+# 128 rows, the compressed indexer (4 tokens per state) at 32 rows.
+_GLM_BLOCK = 640
+# Not 2: a rank-5 page whose leading dim is 2 is read as K/V-first.
+_GLM_BLOCKS = 4
+_GLM_MLA_ROWS = 128
+_GLM_MLA_WIDTH = 512
+_GLM_INDEXER_ROWS = 32
+_GLM_INDEXER_WIDTH = 128
+_GLM_INDEXER_STATES = _GLM_BLOCK // 4  # 160
+_GLM_PAGE_RATIO = 5
+
+
+def _glm_mla_spec(block_size: int, page_bytes: int) -> _Spec:
+    return _Spec(
+        kind=_SpecKind.MLA_ATTENTION,
+        block_size=block_size,
+        page_size_bytes=page_bytes,
+    )
+
+
+def _glm_plane(
+    pages: int, rows: int, width: int, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    return torch.arange(pages * rows * width, dtype=dtype).view(pages, rows, 1, width)
+
+
+def _zero_width(plane: torch.Tensor) -> torch.Tensor:
+    return plane.as_strided((*plane.shape[:-1], 0), plane.stride())
+
+
+def _edit_one(edits, spec: _Spec, cache):
+    config = _Config(
+        kv_cache_groups=[_Group(layer_names=["layer"], kv_cache_spec=spec)]
+    )
+    return edits.apply_kv_cache_group_edits(config, {"layer": cache}, {})["layer"]
+
+
+def _matched_names(edits, spec: _Spec, cache) -> list[str]:
+    return [type(edit).__name__ for edit in edits._EDITS if edit.matches(spec, cache)]
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["tuple", "list"])
+def test_nope_mla_pair_re_viewed_as_logical_block(edits, as_list):
+    """(k_cache, zero-width rope) folds five 128-row pages into one 640-row block."""
+    pages = _GLM_BLOCKS * _GLM_PAGE_RATIO
+    k_cache = _glm_plane(pages, _GLM_MLA_ROWS, _GLM_MLA_WIDTH)
+    pair = (
+        [k_cache, _zero_width(k_cache)] if as_list else (k_cache, _zero_width(k_cache))
+    )
+    spec = _glm_mla_spec(
+        _GLM_BLOCK, _GLM_MLA_ROWS * _GLM_MLA_WIDTH * 2 * _GLM_PAGE_RATIO
+    )
+
+    assert _matched_names(edits, spec, pair) == ["_SubpagedMLAAttentionViewEdit"]
+    edited = _edit_one(edits, spec, pair)
+
+    assert isinstance(edited, torch.Tensor)
+    assert edited.shape == (_GLM_BLOCKS, _GLM_BLOCK, 1, _GLM_MLA_WIDTH)
+    assert edited.data_ptr() == k_cache.data_ptr()
+    assert torch.equal(edited.reshape(-1), k_cache.reshape(-1))
+
+
+def test_compressed_indexer_tuple_keeps_declared_states(edits):
+    """A 1-tuple indexer folds to 160 states, not the 640-token block."""
+    pages = _GLM_BLOCKS * _GLM_PAGE_RATIO
+    k_cache = _glm_plane(pages, _GLM_INDEXER_ROWS, _GLM_INDEXER_WIDTH)
+    cache = (k_cache,)
+    spec = _Spec(
+        kind=_SpecKind.MLA_ATTENTION,
+        block_size=_GLM_BLOCK,
+        page_size_bytes=_GLM_INDEXER_ROWS * _GLM_INDEXER_WIDTH * 2 * _GLM_PAGE_RATIO,
+        num_states=_GLM_INDEXER_STATES,
+    )
+
+    assert _matched_names(edits, spec, cache) == ["_SubpagedMLAAttentionViewEdit"]
+    edited = _edit_one(edits, spec, cache)
+
+    assert isinstance(edited, torch.Tensor)
+    assert edited.shape == (_GLM_BLOCKS, _GLM_INDEXER_STATES, 1, _GLM_INDEXER_WIDTH)
+    assert edited.dtype == torch.bfloat16
+    assert edited.data_ptr() == k_cache.data_ptr()
+    assert torch.equal(edited.reshape(-1), k_cache.reshape(-1))
+
+
+def test_logical_block_one_tuple_passes_through(edits):
+    k_cache = _glm_plane(_GLM_BLOCKS, _GLM_BLOCK, _GLM_MLA_WIDTH)
+    cache = (k_cache,)
+    spec = _glm_mla_spec(_GLM_BLOCK, _GLM_BLOCK * _GLM_MLA_WIDTH * 2)
+
+    assert _edit_one(edits, spec, cache) is cache
+
+
+def test_logical_block_nope_pair_drops_empty_rope(edits):
+    """Ratio 1 still strips the 0-byte rope plane so format 17 never sees it."""
+    k_cache = _glm_plane(_GLM_BLOCKS, _GLM_MLA_ROWS, _GLM_MLA_WIDTH)
+    spec = _glm_mla_spec(_GLM_MLA_ROWS, _GLM_MLA_ROWS * _GLM_MLA_WIDTH * 2)
+
+    edited = _edit_one(edits, spec, (k_cache, _zero_width(k_cache)))
+
+    assert isinstance(edited, torch.Tensor)
+    assert edited.shape == (_GLM_BLOCKS, _GLM_MLA_ROWS, 1, _GLM_MLA_WIDTH)
+    assert edited.data_ptr() == k_cache.data_ptr()
+
+
+def test_two_nonempty_mla_planes_do_not_match(edits):
+    pages = _GLM_BLOCKS * _GLM_PAGE_RATIO
+    k_cache = _glm_plane(pages, _GLM_MLA_ROWS, _GLM_MLA_WIDTH)
+    rope = _glm_plane(pages, _GLM_MLA_ROWS, 64)
+    spec = _glm_mla_spec(
+        _GLM_BLOCK, _GLM_MLA_ROWS * _GLM_MLA_WIDTH * 2 * _GLM_PAGE_RATIO
+    )
+
+    assert _matched_names(edits, spec, (k_cache, rope)) == []
+
+
+def test_glm_hybrid_group_resolves_formats(edits):
+    """NoPE MLA and the indexer become format 13; the KDA page becomes format 2."""
+    lmcache_native = pytest.importorskip("lmcache.lmcache_native")
+
+    # First Party
+    from lmcache.v1.common.custom_types import EngineType
+    from lmcache.v1.common.group_view import EngineGroupInfo
+    from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
+    from lmcache.v1.common.utils import normalize_and_discover_per_layer_formats
+
+    pages = _GLM_BLOCKS * _GLM_PAGE_RATIO
+    mla = _glm_plane(pages, _GLM_MLA_ROWS, _GLM_MLA_WIDTH)
+    mla_spec = _glm_mla_spec(
+        _GLM_BLOCK, _GLM_MLA_ROWS * _GLM_MLA_WIDTH * 2 * _GLM_PAGE_RATIO
+    )
+    idx = _glm_plane(pages, _GLM_INDEXER_ROWS, _GLM_INDEXER_WIDTH)
+    idx_spec = _Spec(
+        kind=_SpecKind.MLA_ATTENTION,
+        block_size=_GLM_BLOCK,
+        page_size_bytes=_GLM_INDEXER_ROWS * _GLM_INDEXER_WIDTH * 2 * _GLM_PAGE_RATIO,
+        num_states=_GLM_INDEXER_STATES,
+    )
+    head = 256
+    elems_per_page = 2 * _GLM_BLOCK * head
+    storage = torch.arange(_GLM_BLOCKS * elems_per_page, dtype=torch.bfloat16)
+    conv = storage.as_strided((_GLM_BLOCKS, elems_per_page // 2), (elems_per_page, 1))
+    ssm = storage.as_strided(
+        (_GLM_BLOCKS, elems_per_page // 2),
+        (elems_per_page, 1),
+        storage_offset=elems_per_page // 2,
+    )
+    kda_spec = _Spec(
+        kind=_SpecKind.MAMBA,
+        block_size=_GLM_BLOCK,
+        page_size_bytes=elems_per_page * 2,
+    )
+    # One engine group holds both MLA leaves; the stub group carries them as
+    # UniformTypeKVCacheSpecs (per-layer specs under one spec).
+    uniform = SimpleNamespace(
+        layer_names=["mla", "idx"],
+        kv_cache_spec=SimpleNamespace(
+            kv_cache_specs={"mla": mla_spec, "idx": idx_spec}
+        ),
+    )
+    config = _Config(
+        kv_cache_groups=[
+            uniform,
+            _Group(layer_names=["kda.0"], kv_cache_spec=kda_spec),
+        ]
+    )
+
+    edited = edits.apply_kv_cache_group_edits(
+        config,
+        {"mla": (mla, _zero_width(mla)), "idx": (idx,), "kda.0": [conv, ssm]},
+        {},
+    )
+    layers = [edited["mla"], edited["idx"], edited["kda.0"]]
+    normalized, formats = normalize_and_discover_per_layer_formats(
+        layers,
+        layer_index_groups=[[0, 1], [2]],
+        serving_engine=EngineType.VLLM,
+        layout_hints={},
+    )
+    fmt13 = lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS
+    fmt2 = lmcache_native.EngineKVFormat.NL_X_NB_TWO_BS_NH_HS
+    assert formats == [fmt13, fmt13, fmt2]
+
+    infos = [
+        EngineGroupInfo(
+            engine_group_id=0, layer_indices=(0,), tokens_per_block=_GLM_BLOCK
+        ),
+        EngineGroupInfo(
+            engine_group_id=0, layer_indices=(1,), tokens_per_block=_GLM_BLOCK
+        ),
+        EngineGroupInfo(
+            engine_group_id=1,
+            layer_indices=(2,),
+            tokens_per_block=_GLM_BLOCK,
+            recurrent_state=True,
+        ),
+    ]
+    manager = KVLayerGroupsManager(
+        normalized,
+        engine_kv_formats=formats,
+        engine_group_infos=infos,
+        lmcache_tokens_per_chunk=_GLM_BLOCK,
+    )
+    groups = manager.kernel_groups
+    assert [(group.slots_per_block, group.tokens_per_block) for group in groups] == [
+        (_GLM_BLOCK, _GLM_BLOCK),
+        (_GLM_INDEXER_STATES, _GLM_BLOCK),
+        (_GLM_BLOCK, _GLM_BLOCK),
+    ]
