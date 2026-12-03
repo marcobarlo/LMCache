@@ -274,16 +274,23 @@ python3 -m lmcache.v1.multiprocess.transport.grpc_impl._proto_gen._generate
 
 mkdir -p /tmp/pytest_site
 cat > /tmp/pytest_site/sitecustomize.py <<'PYEOF'
-import torch
+import sys
 
-try:
-    import torch_npu  # noqa: F401 — required when TORCH_DEVICE_BACKEND_AUTOLOAD=0
-except ImportError:
-    pass
+# The proto generator must not load the NPU stack: in-process libprotoc
+# (grpc_tools) + the CANN runtime segfault (exit 139). The transport test
+# runs _generate.py as a plain `python3 <script>` subprocess; skip the NPU
+# warm-up there.
+if not (len(sys.argv) > 0 and sys.argv[0].endswith("_generate.py")):
+    import torch
 
-if getattr(torch, "npu", None) is not None and torch.npu.is_available():
-    torch.npu.set_device(0)
-    torch.zeros(1, device="npu")
+    try:
+        import torch_npu  # noqa: F401 — required when TORCH_DEVICE_BACKEND_AUTOLOAD=0
+    except ImportError:
+        pass
+
+    if getattr(torch, "npu", None) is not None and torch.npu.is_available():
+        torch.npu.set_device(0)
+        torch.zeros(1, device="npu")
 PYEOF
 
 set +e

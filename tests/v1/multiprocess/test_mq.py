@@ -281,7 +281,10 @@ class MessageQueueTestHelper:
         expected_response: Any,
         num_requests: int = 1,
         num_clients: int = 1,
-        timeout: float = 10.0,
+        # Spawned children pay the NPU stack cold-start cost (torch + torch_npu
+        # import + device context init) before the first message; on Ascend
+        # 910B that alone exceeds 10 s, so the join budget needs headroom.
+        timeout: float = 60.0,
     ) -> None:
         """
         Run a test by starting server and client processes.
